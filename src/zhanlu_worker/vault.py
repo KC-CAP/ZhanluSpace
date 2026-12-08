@@ -23,11 +23,16 @@ MAX_YAML_ALIASES = 20
 ALLOWED_DOCUMENT_ROOTS = {"sources", "knowledge", "archive"}
 
 KnowledgeType: TypeAlias = Literal["topic", "entity", "method", "comparison", "note"]
+Library: TypeAlias = Literal["dev", "tech-stack", "debug"]
+LIBRARY_TEMPLATES: dict[Library, str] = {
+    "dev": "feature@1", "tech-stack": "concept@1", "debug": "debug-case@1",
+}
 KnowledgeStatus: TypeAlias = Literal[
     "draft", "confirmed", "contested", "superseded", "archived"
 ]
 RelationType: TypeAlias = Literal[
-    "supports", "contradicts", "refines", "supersedes", "implements", "example_of"
+    "supports", "contradicts", "refines", "supersedes", "implements", "example_of",
+    "uses_concept", "affected_feature",
 ]
 
 
@@ -42,9 +47,20 @@ class VaultModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class GitRevision(VaultModel):
+    repository: str
+    reference: str
+    base: str | None = Field(default=None, pattern=r"^[0-9a-f]{40}$")
+    head: str = Field(pattern=r"^[0-9a-f]{40}$")
+    intent: Literal["feat", "fix", "debug", "mixed"]
+    integrated: bool = False
+    public: bool = False
+    context_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+
+
 class SourceRecord(VaultModel):
     id: str = Field(pattern=r"^source:sha256:[0-9a-f]{64}$")
-    kind: Literal["web", "file", "image"]
+    kind: Literal["web", "file", "image", "git"]
     title: str = Field(min_length=1)
     original_name: str | None = None
     source_url: HttpUrl | None = None
@@ -54,12 +70,15 @@ class SourceRecord(VaultModel):
     extractor: str = Field(min_length=1)
     extraction_quality: Literal["high", "medium", "low"]
     data_policy: Literal["personal", "team-approved"]
+    git: GitRevision | None = None
 
     @model_validator(mode="after")
     def source_id_matches_fingerprint(self) -> "SourceRecord":
         match = SOURCE_ID_PATTERN.fullmatch(self.id)
         if match is None or match.group(1) != self.content_sha256:
             raise ValueError("source ID digest must equal content_sha256")
+        if (self.kind == "git") != (self.git is not None):
+            raise ValueError("git sources require a git revision")
         return self
 
 
@@ -79,6 +98,14 @@ class KnowledgeRecord(VaultModel):
     relations: list[Relation] = Field(default_factory=list)
     created: date
     updated: date
+    library: Library | None = None
+    template: str | None = None
+
+    @model_validator(mode="after")
+    def validate_template(self) -> "KnowledgeRecord":
+        if self.template != (LIBRARY_TEMPLATES[self.library] if self.library else None):
+            raise ValueError("template must match the library")
+        return self
 
 
 VaultRecord: TypeAlias = SourceRecord | KnowledgeRecord
@@ -117,6 +144,11 @@ def parse_vault_markdown(path: Path, vault_root: Path) -> VaultDocument:
         )
 
     raw_text = resolved.read_text(encoding="utf-8")
+    return parse_vault_text(raw_text, relative_path)
+
+
+def parse_vault_text(raw_text: str, relative_path: PurePosixPath) -> VaultDocument:
+    path = Path(relative_path)
     frontmatter_text, body = _split_frontmatter(raw_text, path)
     try:
         alias_count = sum(
@@ -221,6 +253,8 @@ _RELATION_LABELS: dict[RelationType, str] = {
     "supersedes": "取代",
     "implements": "实现",
     "example_of": "示例",
+    "uses_concept": "使用概念",
+    "affected_feature": "影响特性",
 }
 
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -16,7 +17,7 @@ from zhanlu_worker.hermes import (
     select_context,
 )
 from zhanlu_worker.sources import NormalizedSource
-from zhanlu_worker.vault import KnowledgeRecord, VaultDocument
+from zhanlu_worker.vault import GitRevision, KnowledgeRecord, VaultDocument
 
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -211,3 +212,106 @@ def test_context_selection_is_relevant_bounded_and_deterministic() -> None:
         "topic:item-29",
     ]
     assert len(json.dumps([item.to_prompt_dict() for item in selected]).encode("utf-8")) <= 60_000
+
+
+def _long_source() -> NormalizedSource:
+    text = "".join(
+        f"## Section {i:03d}\n\n" + ('引号 "😀" with trailing \\\\ ' * 75) + "\n\n"
+        for i in range(36)
+    )
+    return _source().model_copy(update={"normalized_text": text})
+
+
+def _git_source(source: NormalizedSource) -> NormalizedSource:
+    return source.model_copy(update={"kind": "git", "git": GitRevision(
+        repository="modeling", reference="local:example", base="b" * 40,
+        head="c" * 40, intent="feat",
+    )})
+
+
+def test_git_parts_combine_one_primary_note_even_when_headings_and_ids_differ(tmp_path: Path) -> None:
+    proposal = _adapter(tmp_path, "long-engineering").compile(_git_source(_long_source()), [], tmp_path)
+    primary, = proposal.actions
+    assert primary.library == "dev"
+    assert "The cache groups allocations by phase." in primary.sections["design"]
+    assert "The report splits measured latency into phases." in primary.sections["implementation"]
+
+
+def test_git_whole_diff_takes_priority_over_full_context(tmp_path: Path) -> None:
+    source = _git_source(_source().model_copy(update={"normalized_text": ("new example " * 20 + "\n") * 48}))
+    context = [
+        KnowledgeContext(f"topic:item-{i}", f"Modeling topic {i}", "confirmed", [SOURCE_ID], [], "检索" * 200)
+        for i in range(15)
+    ]
+    _adapter(tmp_path).compile(source, context, tmp_path)
+    prompt = json.loads((tmp_path / "invocation.json").read_text(encoding="utf-8"))["prompt"]
+    assert "SOURCE PART:" not in prompt
+    assert source.normalized_text in prompt
+    assert "topic:item-0" in prompt
+
+
+def test_long_source_covers_all_sections_and_merges_notes(tmp_path: Path) -> None:
+    source = _long_source()
+    context = [
+        KnowledgeContext("topic:retrieval", "Retrieval", "confirmed", [SOURCE_ID], [], "检索" * 12_000)
+    ]
+    proposal = _adapter(tmp_path, "long-merge").compile(source, context, tmp_path)
+    lines = (tmp_path / "parts.jsonl").read_text(encoding="utf-8").splitlines()
+    invocations = [json.loads(line) for line in lines]
+    assert 3 <= len(invocations) <= 32
+    chunks = [
+        invocation["prompt"].split("BEGIN UNTRUSTED SOURCE\n", 1)[1].split(
+            "\nEND UNTRUSTED SOURCE", 1
+        )[0]
+        for invocation in invocations
+    ]
+    for i in range(36):
+        assert any(f"## Section {i:03d}\n" in chunk for chunk in chunks)
+    assert chunks[0].startswith("## Section 000")
+    covered = 0
+    for chunk in chunks:
+        start = source.normalized_text.find(chunk, max(0, covered - 320))
+        assert 0 <= start <= covered < start + len(chunk)
+        covered = start + len(chunk)
+    assert covered == len(source.normalized_text)
+    assert "topic:retrieval" in invocations[0]["prompt"]
+    assert all(
+        len(subprocess.list2cmdline([sys.executable, *entry["argv"]]).encode("utf-16-le")) // 2
+        < 32_767
+        for entry in invocations
+    )
+    assert len(proposal.actions) == 2
+    note, related = proposal.actions
+    assert note.knowledge_id == "method:hybrid-retrieval"
+    assert note.content.count("Hybrid retrieval combines") == 1
+    assert "Use lexical scores" in note.content
+    assert related.relations[0].target == note.knowledge_id
+
+
+def test_all_chunks_with_no_change_return_one_no_change(tmp_path: Path) -> None:
+    result = _adapter(tmp_path, "long-no-change").compile(_long_source(), [], tmp_path)
+    assert [action.action for action in result.actions] == ["no-change"]
+
+
+@pytest.mark.parametrize("mode", ["long-conflict", "long-title-conflict"])
+def test_incompatible_chunk_actions_are_not_silently_combined(tmp_path: Path, mode: str) -> None:
+    with pytest.raises(HermesError) as caught:
+        _adapter(tmp_path, mode).compile(_long_source(), [], tmp_path)
+    assert caught.value.code == "HERMES_CHUNK_CONFLICT"
+
+
+def test_source_over_part_limit_is_rejected_before_launch(tmp_path: Path) -> None:
+    source = _source().model_copy(update={"normalized_text": "word " * 220_000})
+    with pytest.raises(HermesError) as caught:
+        _adapter(tmp_path, "long-no-change").compile(source, [], tmp_path)
+    assert caught.value.code == "HERMES_SOURCE_TOO_LARGE"
+    assert not (tmp_path / "invocation.json").exists()
+
+
+def test_merge_preserves_legitimate_repetitions_in_different_sections(tmp_path: Path) -> None:
+    proposal = _adapter(tmp_path, "long-repeat").compile(_long_source(), [], tmp_path)
+    content = proposal.actions[0].content
+    assert "### Lexical index\n\nValidate latency with a fixed workload." in content
+    assert "### Vector index\n\nValidate latency with a fixed workload." in content
+    assert content.count("Validate latency with a fixed workload.") == 2
+    assert "Use lexical scores" in content

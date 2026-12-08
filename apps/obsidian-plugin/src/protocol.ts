@@ -8,11 +8,13 @@ const absolutePath = z.string().refine(
 const jobId = z.string().uuid();
 const branch = z.string().regex(/^knowledge\/[0-9]{8}-[a-z0-9][a-z0-9-]{0,63}$/u);
 const commitHash = z.string().regex(/^[0-9a-f]{40}$/u);
+export const materialLibrarySchema = z.enum(["dev", "tech-stack", "debug"]);
 
 const fileInputSchema = z
   .object({
     kind: z.literal("file"),
     value: absolutePath,
+    library: materialLibrarySchema.nullable().optional(),
   })
   .strict();
 
@@ -20,8 +22,22 @@ const urlInputSchema = z
   .object({
     kind: z.literal("url"),
     value: z.string().url().refine((value) => /^https?:\/\//u.test(value)),
+    library: materialLibrarySchema.nullable().optional(),
   })
   .strict();
+
+export const gitInputSchema = z.object({
+  kind: z.literal("git"),
+  value: z.string().min(1).max(2048),
+  repository_path: absolutePath,
+  intent: z.enum(["feat", "fix", "debug", "mixed"]).nullable().optional(),
+  context: z.object({
+    repository_path: absolutePath,
+    head: commitHash,
+    summary: z.string().min(1).max(8000),
+  }).strict().nullable().optional(),
+  target_id: z.string().regex(/^[a-z][a-z0-9-]{2,79}:[a-z0-9][a-z0-9-]{1,119}$/u).nullable().optional(),
+}).strict();
 
 const startRequestSchema = z
   .object({
@@ -31,7 +47,7 @@ const startRequestSchema = z
     vault_path: absolutePath,
     mode: z.enum(["personal", "team"]).nullable().optional(),
     team_repository: z.string().nullable().optional(),
-    input: z.discriminatedUnion("kind", [fileInputSchema, urlInputSchema]),
+    input: z.discriminatedUnion("kind", [fileInputSchema, urlInputSchema, gitInputSchema]),
   })
   .strict();
 
@@ -82,7 +98,7 @@ const completedEventSchema = z
     job_id: jobId,
     result: z
       .object({
-        outcome: z.enum(["merged", "ready", "no_change"]),
+        outcome: z.enum(["merged", "ready", "no_change", "draft"]),
         risk: z.enum(["low", "high"]),
         branch,
         head: commitHash,

@@ -26,7 +26,7 @@ class GitError(Exception):
 
 @dataclass(frozen=True)
 class GitResult:
-    outcome: Literal["merged", "ready", "no_change"]
+    outcome: Literal["merged", "ready", "no_change", "draft"]
     branch: str
     head: str
 
@@ -42,13 +42,36 @@ class GitController:
         *,
         clock: Callable[[], datetime] = _utc_now,
         timeout_seconds: float = 30,
+        proposal_branch: str | None = None,
     ) -> None:
         self.vault_root = vault_root.resolve(strict=True)
         self.clock = clock
         self.timeout_seconds = timeout_seconds
+        if proposal_branch is not None and not re.fullmatch(r"knowledge/[0-9]{8}-ci-[a-f0-9]{32}", proposal_branch):
+            raise GitError("INVALID_PROPOSAL_BRANCH", "invalid CI contribution branch")
+        self.proposal_branch = proposal_branch
 
     def preflight(self) -> None:
         self._preflight()
+
+    def require_private_runtime(self, job_id: str) -> None:
+        folder = f".knowledge-runtime/jobs/{job_id}"
+        targets = [f"{folder}/{name}" for name in (
+            "input/normalized.md", "input/metadata.json", "preview.md", "engineering-proposal.json",
+        )]
+        response = self._run("check-ignore", "--", *targets)
+        if (
+            set(response.stdout.splitlines()) != set(targets)
+            or not all((self.vault_root / value).resolve().is_relative_to(self.vault_root) for value in targets)
+        ):
+            raise GitError("GIT_RUNTIME_NOT_PRIVATE", "Ignore .knowledge-runtime/ before importing Git evidence")
+
+    def describe_preview(self, change_set: ChangeSet) -> GitResult:
+        self._preflight()
+        return GitResult(
+            "draft" if change_set.changes else "no_change",
+            self._branch_name(change_set.ingest_id), self._rev_parse("main"),
+        )
 
     def team_preflight(self, expected_repository: str) -> str:
         """Validate the GitHub destination and fast-forward clean main."""
@@ -94,6 +117,41 @@ class GitController:
             self._run("push", "--set-upstream", "origin", branch),
             "TEAM_PUSH_FAILED",
         )
+
+    def recover_ci_branch(self, ingest_id: str, source_id: str) -> tuple[str, ...] | None:
+        """Recover an already pushed CI proposal without modifying either branch."""
+        if not self.proposal_branch:
+            raise GitError("INVALID_PROPOSAL_BRANCH", "recovery requires a CI contribution branch")
+        ref = f"refs/heads/{self.proposal_branch}"
+        found = self._run("ls-remote", "--exit-code", "--refs", "origin", ref)
+        if found.returncode == 2:
+            return None
+        self._require(found, "TEAM_PROPOSAL_LOOKUP_FAILED")
+        self._require(self._run("fetch", "--no-tags", "origin", ref), "TEAM_PROPOSAL_FETCH_FAILED")
+        pending = self._rev_parse("FETCH_HEAD")
+        if found.stdout.strip() != f"{pending}\t{ref}":
+            raise GitError("TEAM_PROPOSAL_CHANGED", "remote proposal moved during recovery; retry")
+        message = self._require(self._run("show", "-s", "--format=%B", pending), "TEAM_PROPOSAL_INVALID").stdout.strip()
+        if message != f"knowledge: ingest {ingest_id}\n\nSource: {source_id}":
+            raise GitError("TEAM_PROPOSAL_INVALID", "existing branch does not match this CI ingest")
+        ancestry = self._require(
+            self._run("rev-list", "--parents", "--max-count=1", pending), "TEAM_PROPOSAL_INVALID",
+        ).stdout.split()
+        if (
+            len(ancestry) != 2
+            or self._run("merge-base", "--is-ancestor", ancestry[1], "refs/heads/main").returncode != 0
+        ):
+            raise GitError("TEAM_PROPOSAL_INVALID", "existing branch is not one commit based on trusted Vault main")
+        delta = self._require(
+            self._run("diff-tree", "--no-renames", "--no-commit-id", "--name-status", "-r", "-z", ancestry[1], pending),
+            "TEAM_PROPOSAL_INVALID",
+        ).stdout.strip("\0").split("\0")
+        if not delta or len(delta) % 2 or any(
+            code not in {"A", "M"} or not path.startswith(("knowledge/", "sources/", "_meta/"))
+            for code, path in zip(delta[::2], delta[1::2])
+        ):
+            raise GitError("TEAM_PROPOSAL_INVALID", "unexpected paths in existing CI contribution")
+        return tuple(f"{code} {path}" for code, path in zip(delta[::2], delta[1::2]))
 
     def apply(
         self,
@@ -213,6 +271,8 @@ class GitController:
             raise GitError("DIRTY_WORKTREE", "commit, stash, or remove current changes first")
 
     def _branch_name(self, ingest_id: str) -> str:
+        if self.proposal_branch:
+            return self.proposal_branch
         date = self.clock().astimezone(UTC).strftime("%Y%m%d")
         slug = re.sub(r"[^a-z0-9-]", "", ingest_id.lower())[:8] or "import"
         return f"knowledge/{date}-{slug}"

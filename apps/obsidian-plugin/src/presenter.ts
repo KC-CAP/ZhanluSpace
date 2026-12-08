@@ -65,7 +65,7 @@ export function presentImport(state: ImportScreenState): ImportPresentation {
     return {
       title: "导入知识",
       status: "选择一个素材开始",
-      detail: "拖入 Markdown/文本文件，或粘贴一个网页地址。",
+      detail: "选择素材导入或手动提交导入。",
       tone: "neutral",
       facts: sharedFacts(state),
       actions: [{ id: "start", label: "开始导入", primary: true }],
@@ -90,11 +90,23 @@ export function presentImport(state: ImportScreenState): ImportPresentation {
       detail: state.message,
       tone: "error",
       facts: [...sharedFacts(state), `错误代码：${state.code}`],
-      actions: state.retryable ? [{ id: "retry", label: "重试", primary: true }] : [],
+      actions: state.retryable
+        ? [{ id: "retry", label: "重试", primary: true }]
+        : [{ id: "start", label: "按修改后的输入导入", primary: true }],
     };
   }
 
   const { result } = state.event;
+  if (result.outcome === "draft") {
+    return {
+      title: "导入知识",
+      status: "已生成本地草稿，未发布",
+      detail: "源变更未确认合入、共享范围不确定，或附带了不能直接共享的 Agent 摘要。",
+      tone: "warning",
+      facts: [...sharedFacts(state), result.ingest_manifest],
+      actions: [],
+    };
+  }
   const facts = [
     ...sharedFacts(state),
     `分支：${result.branch}`,
@@ -125,7 +137,7 @@ export function presentImport(state: ImportScreenState): ImportPresentation {
     return {
       title: "导入知识",
       status: "需要你确认后合入",
-      detail: "这次变更会影响已有知识，请先查看差异。",
+      detail: "请先查看本次知识变更的差异。",
       tone: "warning",
       facts,
       actions: [
@@ -136,7 +148,7 @@ export function presentImport(state: ImportScreenState): ImportPresentation {
   }
   return {
     title: "导入知识",
-    status: "已自动合入个人知识库",
+    status: result.risk === "high" ? "已确认并合入个人知识库" : "已自动合入个人知识库",
     detail: `已更新 ${String(result.changed_files.length)} 个文件。`,
     tone: "success",
     facts,

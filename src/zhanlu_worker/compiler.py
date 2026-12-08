@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path, PurePosixPath
@@ -10,6 +11,7 @@ from typing import Literal
 
 import yaml
 
+from .engineering import extend_sections, prepare_engineering
 from .proposals import (
     CompilationProposal,
     CreateAction,
@@ -18,14 +20,18 @@ from .proposals import (
     ProposedRelation,
     SupersedeAction,
 )
+from .quality import validate_proposal_quality
+from .reading import link_label, preview, readable_path, with_reading
 from .sources import NormalizedSource
 from .vault import (
+    LIBRARY_TEMPLATES,
     KnowledgeRecord,
     Relation,
     SourceRecord,
     VaultDocument,
     VaultIndex,
     build_vault_index,
+    parse_vault_text,
     render_relation_block,
 )
 
@@ -39,6 +45,7 @@ _TYPE_DIRECTORIES = {
     "note": "notes",
 }
 _ALLOWED_CHANGE_ROOTS = {"sources", "knowledge", "archive", "attachments", "_meta"}
+_LIBRARY_LABELS = {"dev": "开发库", "tech-stack": "技术栈库", "debug": "Debug 库"}
 
 
 class CompileError(Exception):
@@ -103,10 +110,17 @@ class ChangeCompiler:
         metadata: CompileMetadata,
         *,
         original_path: Path | None = None,
+        target_id: str | None = None,
+        draft_ids: dict[str, str] | None = None,
     ) -> ChangeSet:
         if proposal.source_id != source.source_id:
             raise CompileError("proposal source does not match normalized source")
         index = build_vault_index(self.vault_root)
+        if source.structured:
+            proposal = prepare_engineering(source, proposal, index, target_id, draft_ids)
+            if isinstance(proposal.actions[0], NoChangeAction):
+                return ChangeSet(metadata.ingest_id, source.source_id, (), ("no-change",), (), (), 0, False)
+        validate_proposal_quality(proposal, source)
         changes: list[FileChange] = []
         source_changes = self._source_changes(source, metadata, index, original_path)
         changes.extend(source_changes)
@@ -120,6 +134,10 @@ class ChangeCompiler:
         for action in proposal.actions:
             if isinstance(action, NoChangeAction):
                 continue
+            if not source.structured and isinstance(action, (ExistingAction, SupersedeAction)):
+                entry = index.knowledge.get(action.target_id)
+                if entry and isinstance(entry.record, KnowledgeRecord) and entry.record.library:
+                    raise CompileError("select the matching library to update this structured note")
             if isinstance(action, CreateAction):
                 self._apply_create(action, source, metadata, index, drafts, touched)
                 relation_changes.extend(_relation_descriptions(action.relations))
@@ -139,6 +157,10 @@ class ChangeCompiler:
                 relation_changes.append(f"supersedes:{action.target_id}")
 
         prospective_index = self._prospective_index(index, drafts)
+        for source_change in source_changes:
+            if source_change.path.name == "source.md":
+                document = parse_vault_text(source_change.content.decode("utf-8"), source_change.path)
+                prospective_index.sources[document.record.id] = document
         for knowledge_id in sorted(touched):
             draft = drafts[knowledge_id]
             content = _render_knowledge(draft, prospective_index)
@@ -146,7 +168,15 @@ class ChangeCompiler:
             if change is not None:
                 changes.append(change)
 
-        index_content = _render_index(prospective_index).encode("utf-8")
+        engineering_indexes = source.structured or (self.vault_root / "_meta/sections").is_dir()
+        if source.structured:
+            for library in _LIBRARY_LABELS:
+                path = PurePosixPath("_meta/sections") / f"{library}.md"
+                section = _render_section_index(prospective_index, library)
+                section_change = self._file_change(path, section.encode("utf-8"))
+                if section_change is not None:
+                    changes.append(section_change)
+        index_content = _render_index(prospective_index, engineering_indexes).encode("utf-8")
         index_change = self._file_change(PurePosixPath("_meta/index.md"), index_content)
         if index_change is not None:
             changes.append(index_change)
@@ -186,7 +216,8 @@ class ChangeCompiler:
             changes=tuple(changes),
             semantic_actions=semantic_actions,
             relation_changes=tuple(sorted(set(relation_changes))),
-            warnings=(),
+            warnings=(("GIT_REVIEW_REQUIRED",) if source.git else
+                      ("STRUCTURED_MATERIAL_REVIEW_REQUIRED",) if source.library else ()),
             modified_existing_knowledge=modified_existing,
             replaces_confirmed=replaces_confirmed,
         )
@@ -198,9 +229,13 @@ class ChangeCompiler:
         index: VaultIndex,
         original_path: Path | None,
     ) -> list[FileChange]:
-        if source.source_id in index.sources:
-            return []
-        source_root = "files" if source.kind == "file" else "web"
+        previous = index.sources.get(source.source_id)
+        if previous is not None:
+            if not source.git or not source.git.context_sha256 or not isinstance(previous.record, SourceRecord):
+                return []
+            if previous.record.git and previous.record.git.context_sha256 == source.git.context_sha256:
+                return []
+        source_root = {"file": "files", "web": "web", "git": "git"}[source.kind]
         directory = PurePosixPath("sources") / source_root / source.content_sha256
         record = SourceRecord(
             id=source.source_id,
@@ -214,9 +249,17 @@ class ChangeCompiler:
             extractor=source.extractor,
             extraction_quality=source.extraction_quality,
             data_policy="personal",
+            git=source.git,
         )
         source_document = _frontmatter(record.model_dump(mode="json", exclude_none=True))
-        source_document += "\n" + source.normalized_text
+        if source.git:
+            source_document += (
+                f"\n# Git 变更证据\n\n- 来源：{source.git.reference}\n"
+                f"- 基准：{source.git.base or 'root'}\n- 提交：{source.git.head}\n"
+                "\n原始差异和 Agent 摘要未写入 Vault；请在来源仓库核对证据。\n"
+            )
+        else:
+            source_document += "\n" + source.normalized_text
         changes = [
             change
             for change in [
@@ -226,11 +269,19 @@ class ChangeCompiler:
         ]
         if source.kind == "file" and original_path is not None:
             resolved = original_path.resolve(strict=True)
+            suffix = resolved.suffix.lower()
+            archive_name = "original.md.txt" if suffix == ".md" else f"original{suffix}"
             original_change = self._file_change(
-                directory / f"original{resolved.suffix.lower()}", resolved.read_bytes()
+                directory / archive_name, resolved.read_bytes()
             )
             if original_change is not None:
                 changes.append(original_change)
+                # Keep the bytes identical even in an existing Vault with *.txt text.
+                attributes = self._file_change(
+                    directory / ".gitattributes", f"{archive_name} -text\n".encode("utf-8")
+                )
+                if attributes is not None:
+                    changes.append(attributes)
         return changes
 
     def _apply_create(
@@ -258,10 +309,24 @@ class ChangeCompiler:
             relations=relations,
             created=metadata.created_at.date(),
             updated=metadata.created_at.date(),
+            library=action.library if source.structured else None,
+            template=LIBRARY_TEMPLATES[action.library] if source.structured and action.library else None,
         )
         path = PurePosixPath("knowledge") / _TYPE_DIRECTORIES[action.knowledge_type] / (
             action.knowledge_id.split(":", 1)[1] + ".md"
         )
+        if record.library:
+            slug = (
+                "general" if record.library == "tech-stack" else
+                re.sub(r"[^a-z0-9-]+", "-", source.git.repository.casefold()).strip("-")[:64]
+                if source.git else "materials"
+            )
+            folder = PurePosixPath("knowledge") / record.library / slug
+            occupied = {doc.relative_path.as_posix().casefold() for doc in index.knowledge.values()}
+            occupied.update(draft.path.as_posix().casefold() for draft in drafts.values())
+            path = readable_path(folder, action.title, action.knowledge_id, occupied)
+            if (self.vault_root / path).exists():
+                raise CompileError("engineering note path already exists")
         body = f"# {action.title}\n\n{_sourced_section(source.source_id, '', action.content)}"
         drafts[action.knowledge_id] = _KnowledgeDraft(
             record=record,
@@ -311,6 +376,11 @@ class ChangeCompiler:
                 "updated": metadata.created_at.date(),
             }
         )
+        if source.structured and draft.record.library:
+            draft.body = extend_sections(
+                draft.body, draft.record.library, action.sections or {}, source.source_id
+            )
+            return
         marker = _source_marker(source.source_id)
         if marker not in draft.body:
             heading = {
@@ -480,20 +550,31 @@ def _frontmatter(payload: dict[str, object]) -> str:
 def _render_knowledge(draft: _KnowledgeDraft, index: VaultIndex) -> str:
     relation_block = render_relation_block(draft.record, index)
     return (
-        _frontmatter(draft.record.model_dump(mode="json"))
+        _frontmatter(draft.record.model_dump(mode="json", exclude_none=True))
         + "\n"
-        + draft.body.rstrip()
+        + (with_reading(draft.body, draft.record, index) if draft.record.library else draft.body.rstrip())
         + "\n\n"
         + relation_block
         + "\n"
     )
 
 
-def _render_index(index: VaultIndex) -> str:
+def _render_index(index: VaultIndex, engineering_indexes: bool = False) -> str:
     lines = ["# 知识索引", ""]
+    if engineering_indexes:
+        lines.extend([
+            "## 从问题进入", "",
+            "- **某个功能为什么这样做、改了哪里？** → [[_meta/sections/dev|开发库]]",
+            "- **某个机制怎么工作、什么时候适用？** → [[_meta/sections/tech-stack|技术栈库]]",
+            "- **遇到报错或结果异常，先查什么？** → [[_meta/sections/debug|Debug 库]]", "",
+            "先按错误词、算子名或功能名搜索；需要核实结论时，打开笔记顶部的来源链接。图谱用于浏览关联。",
+            "",
+        ])
     grouped: dict[str, list[VaultDocument]] = {}
     for document in index.knowledge.values():
         assert isinstance(document.record, KnowledgeRecord)
+        if engineering_indexes and document.record.library:
+            continue
         grouped.setdefault(document.record.type, []).append(document)
     for knowledge_type in sorted(grouped):
         lines.extend([f"## {knowledge_type}", ""])
@@ -506,6 +587,21 @@ def _render_index(index: VaultIndex) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
+def _render_section_index(index: VaultIndex, library: str) -> str:
+    lines = [f"# {_LIBRARY_LABELS[library]}", "", "[[_meta/index|返回知识索引]]", ""]
+    items = [item for item in index.knowledge.values()
+             if isinstance(item.record, KnowledgeRecord) and item.record.library == library
+             and item.record.status != "archived"]
+    for item in sorted(items, key=lambda value: (value.title, value.relative_path)):
+        lines.append(f"- [[{item.relative_path.with_suffix('').as_posix()}|{link_label(item.title)}]]")
+        answer = preview(item, library)
+        if answer:
+            lines.append(f"  {answer}")
+    if not items:
+        lines.append("尚无已发布的记录。")
+    return "\n".join(lines) + "\n"
+
+
 def _render_manifest(
     metadata: CompileMetadata,
     source: NormalizedSource,
@@ -514,8 +610,12 @@ def _render_manifest(
     relation_changes: tuple[str, ...],
 ) -> str:
     profile = metadata.hermes_profile or "default"
+    title = " ".join(source.title.split()) or "未命名素材"
+    heading = re.sub(r"([\\\[\]_*`<>#!])", r"\\\1", title)
     lines = [
-        f"# 导入 {metadata.ingest_id}",
+        _frontmatter({"ingest_id": metadata.ingest_id, "title": f"导入：{title}"}).rstrip(),
+        "",
+        f"# 导入：{heading}",
         "",
         f"- 来源：`{source.source_id}`",
         f"- 输入：`{source.original_name or source.source_url or source.title}`",

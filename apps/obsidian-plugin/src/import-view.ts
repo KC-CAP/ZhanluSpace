@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { ItemView, Notice, type WorkspaceLeaf } from "obsidian";
 
 import { presentImport, type ImportActionId, type ImportScreenState } from "./presenter";
-import type { CompletedEvent, Request } from "./protocol";
+import { gitInputSchema, materialLibrarySchema, type CompletedEvent, type Request } from "./protocol";
 import { WorkerError, type RunningJob, type WorkerClient } from "./worker-client";
 import type { ZhanluSettings } from "./settings";
 
@@ -23,6 +23,12 @@ type ImportInput = Extract<Request, { type: "start" }>["input"];
 export class ImportView extends ItemView {
   private selectedFilePath: string | undefined;
   private urlValue = "";
+  private inputMode: "material" | "git" = "material";
+  private materialLibrary = "";
+  private gitRepository = "";
+  private gitReference = "";
+  private gitIntent = "";
+  private targetId = "";
   private currentJob: RunningJob | undefined;
   private lastInput: ImportInput | undefined;
   private completed: CompletedEvent | undefined;
@@ -84,6 +90,26 @@ export class ImportView extends ItemView {
   }
 
   private renderInputs(root: HTMLElement): void {
+    const modeLabel = root.createEl("label", { text: "导入入口" });
+    const mode = modeLabel.createEl("select");
+    mode.createEl("option", { value: "material", text: "网页 URL / 文件" });
+    mode.createEl("option", { value: "git", text: "PR / MR / Git 提交" });
+    mode.value = this.inputMode;
+    mode.addEventListener("change", () => {
+      this.inputMode = mode.value === "git" ? "git" : "material";
+      this.screen = this.idleScreen();
+      this.render();
+    });
+    if (this.inputMode === "git") {
+      this.renderGitInputs(root);
+      return;
+    }
+    const library = root.createEl("label", { text: "目标知识库" }).createEl("select");
+    for (const [value, text] of [["", "通用导入"], ["tech-stack", "技术栈库"], ["dev", "开发库"], ["debug", "Debug 库"]]) {
+      library.createEl("option", { value, text });
+    }
+    library.value = this.materialLibrary;
+    library.addEventListener("change", () => { this.materialLibrary = library.value; });
     const dropZone = root.createDiv({ cls: "zhanlu-drop-zone" });
     dropZone.createEl("strong", { text: this.selectedFilePath ? "已选择文件" : "拖入一个 .md 或 .txt 文件" });
     dropZone.createEl("span", {
@@ -109,6 +135,24 @@ export class ImportView extends ItemView {
       this.urlValue = input.value.trim();
       if (this.urlValue) this.selectedFilePath = undefined;
     });
+  }
+
+  private renderGitInputs(root: HTMLElement): void {
+    const field = (label: string, value: string, placeholder: string, update: (value: string) => void) => {
+      const container = root.createEl("label", { text: label, cls: "zhanlu-url-label" });
+      const input = container.createEl("input", { type: "text", value, placeholder });
+      input.addEventListener("input", () => update(input.value.trim()));
+    };
+    field("源码仓的本地根目录", this.gitRepository, "D:\\develop\\project", (v) => { this.gitRepository = v; });
+    field("PR/MR 链接、完整 SHA 或 BASE..HEAD", this.gitReference, "https://github.com/org/project/pull/42", (v) => { this.gitReference = v; });
+    field("目标知识 ID（可选）", this.targetId, "留空：新建或关联同一变更", (v) => { this.targetId = v; });
+    const kind = root.createEl("label", { text: "变更意图（可选）" }).createEl("select");
+    for (const [value, text] of [["", "按提交标题识别"], ["feat", "feat：功能"], ["fix", "fix：修复"], ["debug", "debug：排障"], ["mixed", "混合"]]) {
+      kind.createEl("option", { value, text });
+    }
+    kind.value = this.gitIntent;
+    kind.addEventListener("change", () => { this.gitIntent = kind.value; });
+    root.createEl("p", { text: "这里不读取 Agent 会话。代码变更会先生成草稿，正式入库仍需确认或审核。" });
   }
 
   private handleDrop(event: DragEvent): void {
@@ -168,7 +212,19 @@ export class ImportView extends ItemView {
   }
 
   private selectedInput(): ImportInput | undefined {
-    if (this.selectedFilePath) return { kind: "file", value: this.selectedFilePath };
+    if (this.inputMode === "git") {
+      const parsed = gitInputSchema.safeParse({
+        kind: "git", value: this.gitReference, repository_path: this.gitRepository,
+        ...(this.gitIntent ? { intent: this.gitIntent } : {}),
+        ...(this.targetId ? { target_id: this.targetId } : {}),
+      });
+      if (parsed.success) return parsed.data;
+      new Notice("请填写源码仓绝对路径、提交范围，并核对可选的目标知识 ID");
+      return undefined;
+    }
+    const library = materialLibrarySchema.safeParse(this.materialLibrary);
+    const selection = library.success ? { library: library.data } : {};
+    if (this.selectedFilePath) return { kind: "file", value: this.selectedFilePath, ...selection };
     if (!this.urlValue) {
       new Notice("请先拖入文件或填写网页地址");
       return undefined;
@@ -176,7 +232,17 @@ export class ImportView extends ItemView {
     try {
       const url = new URL(this.urlValue);
       if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("unsupported protocol");
-      return { kind: "url", value: url.toString() };
+      if (
+        (url.hostname === "github.com" && /^\/[^/]+\/[^/]+\/pull\/[0-9]+(?:\/|$)/u.test(url.pathname))
+        || (url.hostname === "gitlab.com" && /\/-\/merge_requests\/[0-9]+(?:\/|$)/u.test(url.pathname))
+      ) {
+        this.inputMode = "git";
+        this.gitReference = this.urlValue;
+        this.render();
+        new Notice("PR/MR 链接属于提交导入，请补充本地源码仓路径");
+        return undefined;
+      }
+      return { kind: "url", value: url.toString(), ...selection };
     } catch {
       new Notice("请输入有效的 http 或 https 网页地址");
       return undefined;

@@ -1,0 +1,32 @@
+# Template: copy into the SOURCE repo at .github/workflows/zhanlu-post-merge.yml.
+name: Zhanlu post-merge knowledge
+on:
+  pull_request_target:
+    types: [closed]
+
+# The workflow never checks out or executes code from the source PR.
+permissions: {}
+
+jobs:
+  knowledge:
+    if: >-
+      vars.ZHANLU_KNOWLEDGE_CI_ENABLED == 'true' &&
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.base.ref == (vars.ZHANLU_CI_TARGET_BRANCH || 'main')
+    runs-on: [self-hosted, zhanlu-knowledge]
+    timeout-minutes: 25
+    concurrency:
+      group: zhanlu-post-merge-${{ github.repository }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    env:
+      ZHANLU_KNOWLEDGE_CI_ENABLED: ${{ vars.ZHANLU_KNOWLEDGE_CI_ENABLED }}
+      ZHANLU_CI_TARGET_BRANCH: ${{ vars.ZHANLU_CI_TARGET_BRANCH }}
+      ZHANLU_VAULT_REPOSITORY: ${{ vars.ZHANLU_VAULT_REPOSITORY }}
+      ZHANLU_CI_HERMES_EXECUTABLE: ${{ vars.ZHANLU_CI_HERMES_EXECUTABLE }}
+      ZHANLU_HERMES_PROFILE: ${{ vars.ZHANLU_HERMES_PROFILE }}
+      GH_TOKEN: ${{ secrets.ZHANLU_GITHUB_TOKEN }}
+      DEEPSEEK_API_KEY: ${{ secrets.ZHANLU_DEEPSEEK_API_KEY }}
+    steps:
+      - name: Open a draft knowledge PR
+        shell: bash
+        run: python -I -m zhanlu_worker.ci_merge

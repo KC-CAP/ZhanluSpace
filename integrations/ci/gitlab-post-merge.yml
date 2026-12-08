@@ -1,0 +1,14 @@
+# Template: include locally from .gitlab-ci.yml in the SOURCE repo.
+zhanlu_knowledge:
+  stage: .post
+  tags: [zhanlu-knowledge]
+  timeout: 25m
+  resource_group: zhanlu-post-merge
+  variables:
+    GIT_STRATEGY: none
+  rules:
+    - if: '$ZHANLU_KNOWLEDGE_CI_ENABLED == "true" && $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_REF_PROTECTED == "true" && (($ZHANLU_CI_TARGET_BRANCH && $CI_COMMIT_BRANCH == $ZHANLU_CI_TARGET_BRANCH) || (($ZHANLU_CI_TARGET_BRANCH == null || $ZHANLU_CI_TARGET_BRANCH == "") && $CI_COMMIT_BRANCH == "main"))'
+      when: always
+    - when: never
+  script:
+    - python -I -m zhanlu_worker.ci_merge

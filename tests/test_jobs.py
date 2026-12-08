@@ -119,7 +119,7 @@ def test_low_risk_job_runs_real_compiler_validator_and_git_merge(tmp_path: Path)
             "knowledge_type": "method",
             "status": "draft",
             "confidence": 0.8,
-            "content": "任务创建混合召回知识。",
+            "content": "混合召回并行查询关键词索引和向量索引，再融合结果以覆盖稀有术语及近义改写。",
             "citations": [source_id],
             "relations": [],
         }
@@ -142,6 +142,40 @@ def test_low_risk_job_runs_real_compiler_validator_and_git_merge(tmp_path: Path)
     assert (root / "knowledge" / "methods" / "hybrid-retrieval-job.md").exists()
 
 
+def test_quality_rejection_does_not_apply_changes(tmp_path: Path) -> None:
+    root = _repository(tmp_path)
+    head = _git(root, "rev-parse", "HEAD").stdout
+    request = _start(root, _input(tmp_path), "88888888-8888-4888-8888-888888888888")
+    hermes = ProposalHermes(lambda source_id: {
+        "action": "create", "knowledge_id": "method:placeholder",
+        "title": "Original", "knowledge_type": "method", "status": "draft",
+        "confidence": 0.8, "content": "See source.", "citations": [source_id],
+    })
+    terminal = _runner(root, hermes).handle(request, lambda event: None)
+
+    assert terminal.type == "error"
+    assert terminal.code == "KNOWLEDGE_QUALITY_FAILED"
+    assert _git(root, "rev-parse", "HEAD").stdout == head
+    assert not (root / "knowledge" / "methods" / "placeholder.md").exists()
+
+
+def test_archive_uses_same_snapshot_as_extraction(tmp_path: Path) -> None:
+    root = _repository(tmp_path)
+    source_path = _input(tmp_path)
+    original = source_path.read_bytes()
+    request = _start(root, source_path, "99999999-9999-4999-8999-999999999999")
+
+    def save_new_version(event: Event) -> None:
+        if event.type == "state" and event.state == "extracting":
+            source_path.write_bytes(b"# A different version\n")
+
+    hermes = ProposalHermes(lambda _: {"action": "no-change", "reason": "Read-only evidence"})
+    terminal = _runner(root, hermes).handle(request, save_new_version)
+    assert terminal.type == "completed"
+    archive, = (root / "sources").rglob("original.md.txt")
+    assert archive.read_bytes() == original
+
+
 def test_high_risk_job_returns_ready_and_confirm_merges_exact_head(tmp_path: Path) -> None:
     root = _repository(tmp_path)
     request = _start(
@@ -152,7 +186,7 @@ def test_high_risk_job_returns_ready_and_confirm_merges_exact_head(tmp_path: Pat
             "action": "contradict",
             "target_id": "topic:retrieval",
             "confidence": 0.7,
-            "content": "新来源提出相反边界。",
+            "content": "新来源发现指代模糊时，关键词召回无法覆盖跨术语的同义表达。",
             "citations": [source_id],
             "relations": [],
         }

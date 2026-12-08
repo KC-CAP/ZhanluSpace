@@ -1,0 +1,6 @@
+{
+  "name": "zhanlu-knowledge",
+  "version": "0.1.0",
+  "description": "Manually import engineering changes, read committed Zhanlu notes, and maintain documentation and navigation.",
+  "skills": "./skills/"
+}

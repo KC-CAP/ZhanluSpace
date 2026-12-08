@@ -7,7 +7,9 @@ from pathlib import PurePosixPath, PureWindowsPath
 from typing import Annotated, Literal, TypeAlias
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl, field_validator
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, SerializerFunctionWrapHandler, field_validator, model_serializer
+
+from .vault import Library
 
 
 JobState: TypeAlias = Literal[
@@ -22,7 +24,7 @@ JobState: TypeAlias = Literal[
     "paused",
 ]
 RiskLevel: TypeAlias = Literal["low", "high"]
-Outcome: TypeAlias = Literal["merged", "ready", "no_change"]
+Outcome: TypeAlias = Literal["merged", "ready", "no_change", "draft"]
 VaultMode: TypeAlias = Literal["personal", "team"]
 
 _BRANCH_PATTERN = re.compile(r"^knowledge/[0-9]{8}-[a-z0-9][a-z0-9-]{0,63}$")
@@ -41,19 +43,49 @@ class ProtocolModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
-class FileInput(ProtocolModel):
+class MaterialInput(ProtocolModel):
+    library: Library | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_unselected_library(self, handler: SerializerFunctionWrapHandler) -> dict:
+        data = handler(self)
+        if self.library is None:
+            data.pop("library", None)
+        return data
+
+
+class FileInput(MaterialInput):
     kind: Literal["file"]
     value: str
 
     _absolute_file = field_validator("value")(_require_absolute_path)
 
 
-class UrlInput(ProtocolModel):
+class UrlInput(MaterialInput):
     kind: Literal["url"]
     value: HttpUrl
 
 
-JobInput: TypeAlias = Annotated[FileInput | UrlInput, Field(discriminator="kind")]
+class AgentEvidence(ProtocolModel):
+    repository_path: str
+    head: str = Field(pattern=_COMMIT_PATTERN.pattern)
+    summary: str = Field(min_length=1, max_length=8_000)
+
+    _absolute_repository = field_validator("repository_path")(_require_absolute_path)
+
+
+class GitInput(ProtocolModel):
+    kind: Literal["git"]
+    value: str = Field(min_length=1, max_length=2_048)
+    repository_path: str
+    intent: Literal["feat", "fix", "debug", "mixed"] | None = None
+    context: AgentEvidence | None = None
+    target_id: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9-]{2,79}:[a-z0-9][a-z0-9-]{1,119}$")
+
+    _absolute_repository = field_validator("repository_path")(_require_absolute_path)
+
+
+JobInput: TypeAlias = Annotated[FileInput | UrlInput | GitInput, Field(discriminator="kind")]
 
 
 class RequestBase(ProtocolModel):

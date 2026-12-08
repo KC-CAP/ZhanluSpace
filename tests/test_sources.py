@@ -149,7 +149,7 @@ def test_staging_is_exclusive_and_keeps_metadata_separate(tmp_path: Path) -> Non
     source = acquire_file(source_path, now=lambda: NOW)
     job_dir = tmp_path / "job"
 
-    write_staged_source(job_dir, source, original_path=source_path)
+    write_staged_source(job_dir, source, original_bytes=source_path.read_bytes())
 
     assert (job_dir / "input" / "normalized.md").read_text(encoding="utf-8") == (
         source.normalized_text
@@ -162,4 +162,4 @@ def test_staging_is_exclusive_and_keeps_metadata_separate(tmp_path: Path) -> Non
     assert (job_dir / "input" / "original.md").read_bytes() == source_path.read_bytes()
 
     with pytest.raises(FileExistsError):
-        write_staged_source(job_dir, source, original_path=source_path)
+        write_staged_source(job_dir, source, original_bytes=source_path.read_bytes())

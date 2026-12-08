@@ -1,0 +1,12 @@
+{
+  "search": "path:/^knowledge\\/.*\\.md$/",
+  "showTags": false,
+  "showAttachments": false,
+  "hideUnresolved": true,
+  "showOrphans": true,
+  "colorGroups": [
+    {"query": "path:knowledge/dev/", "color": {"a": 1, "rgb": 5608681}},
+    {"query": "path:knowledge/tech-stack/", "color": {"a": 1, "rgb": 3323305}},
+    {"query": "path:knowledge/debug/", "color": {"a": 1, "rgb": 14518870}}
+  ]
+}

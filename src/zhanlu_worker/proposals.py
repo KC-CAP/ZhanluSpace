@@ -6,7 +6,7 @@ from typing import Annotated, Literal, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .vault import KNOWLEDGE_ID_PATTERN, SOURCE_ID_PATTERN, KnowledgeStatus, KnowledgeType, RelationType
+from .vault import KNOWLEDGE_ID_PATTERN, SOURCE_ID_PATTERN, KnowledgeStatus, KnowledgeType, Library, RelationType
 
 
 class ProposalModel(BaseModel):
@@ -30,6 +30,8 @@ class CreateAction(ProposalModel):
     content: str = Field(min_length=1)
     citations: list[str] = Field(min_length=1)
     relations: list[ProposedRelation] = Field(default_factory=list)
+    library: Library | None = None
+    sections: dict[str, str] | None = None
 
 
 class ExistingAction(ProposalModel):
@@ -39,6 +41,7 @@ class ExistingAction(ProposalModel):
     content: str = Field(min_length=1)
     citations: list[str] = Field(min_length=1)
     relations: list[ProposedRelation] = Field(default_factory=list)
+    sections: dict[str, str] | None = None
 
 
 class SupersedeAction(ProposalModel):

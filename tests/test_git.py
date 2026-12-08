@@ -67,7 +67,7 @@ def _change_set(tmp_path: Path, root: Path) -> ChangeSet:
                     "knowledge_type": "method",
                     "status": "draft",
                     "confidence": 0.8,
-                    "content": "混合召回组合关键词与语义检索。",
+                    "content": "混合召回组合关键词与语义检索。前者覆盖稀有术语，后者补足近义改写，然后对候选项融合排序。",
                     "citations": [source.source_id],
                     "relations": [],
                 }

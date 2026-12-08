@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import io
 import os
 import sys
 from typing import TextIO
@@ -12,7 +13,9 @@ from pydantic import TypeAdapter, ValidationError
 
 from .hermes import HermesAdapter, HermesConfig
 from .jobs import JobRunner
+from .manual_cli import format_search_text, make_parser, read_reviewed, request_line
 from .protocol import ErrorEvent, Event, Request
+from .sources import SourceAcquisitionError
 
 
 _FALLBACK_JOB_ID = UUID("00000000-0000-4000-8000-000000000000")
@@ -25,8 +28,8 @@ def run_cli(stdin: TextIO, stdout: TextIO, stderr: TextIO, runner) -> int:
         return _write_malformed(stdout, "expected exactly one JSON request line")
     try:
         request = TypeAdapter(Request).validate_json(lines[0])
-    except ValidationError as error:
-        print(f"invalid request: {error}", file=stderr)
+    except ValidationError:
+        print("invalid request: validation failed", file=stderr)
         return _write_malformed(stdout, "request does not satisfy protocol version 1")
 
     adapter = TypeAdapter(Event)
@@ -111,6 +114,24 @@ def main() -> None:
     sys.stdin.reconfigure(encoding="utf-8", errors="strict")
     sys.stdout.reconfigure(encoding="utf-8", errors="strict", newline="\n")
     sys.stderr.reconfigure(encoding="utf-8", errors="replace", newline="\n")
+    if len(sys.argv) > 1:
+        args = make_parser().parse_args()
+        try:
+            if args.command in {"search", "get"}:
+                result = read_reviewed(args)
+                if args.command == "search" and args.format == "text":
+                    print(format_search_text(result))
+                else:
+                    print(json.dumps(result, ensure_ascii=False))
+                return
+            request = request_line(args, sys.stdin)
+        except (SourceAcquisitionError, OSError) as error:
+            print(json.dumps({
+                "error": getattr(error, "code", "VAULT_UNAVAILABLE"),
+                "message": str(error) if isinstance(error, SourceAcquisitionError) else "Could not open the Vault",
+            }, ensure_ascii=False))
+            raise SystemExit(1) from error
+        raise SystemExit(run_cli(io.StringIO(request), sys.stdout, sys.stderr, build_runner()))
     raise SystemExit(run_cli(sys.stdin, sys.stdout, sys.stderr, build_runner()))
 
 

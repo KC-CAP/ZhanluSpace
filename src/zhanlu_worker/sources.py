@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import shutil
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -13,6 +12,7 @@ import httpx
 from bs4 import BeautifulSoup, Tag
 from pydantic import BaseModel, ConfigDict, HttpUrl
 
+from .vault import GitRevision, Library
 
 MAX_SOURCE_BYTES = 10 * 1024 * 1024
 REQUEST_TIMEOUT_SECONDS = 20.0
@@ -33,7 +33,7 @@ class NormalizedSource(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     source_id: str
-    kind: Literal["file", "web"]
+    kind: Literal["file", "web", "git"]
     title: str
     normalized_text: str
     content_sha256: str
@@ -44,6 +44,12 @@ class NormalizedSource(BaseModel):
     retrieved_at: datetime
     extractor: str
     extraction_quality: Literal["high", "medium", "low"]
+    git: GitRevision | None = None
+    library: Library | None = None
+
+    @property
+    def structured(self) -> bool:
+        return self.git is not None or self.library is not None
 
 
 def _utc_now() -> datetime:
@@ -65,6 +71,14 @@ def acquire_file(
     *,
     now: Callable[[], datetime] = _utc_now,
 ) -> NormalizedSource:
+    return acquire_file_snapshot(path, now=now)[0]
+
+
+def acquire_file_snapshot(
+    path: Path | str,
+    *,
+    now: Callable[[], datetime] = _utc_now,
+) -> tuple[NormalizedSource, bytes]:
     candidate = Path(path)
     if candidate.is_symlink():
         raise SourceAcquisitionError("SYMLINK_NOT_ALLOWED", "file input cannot be a symlink")
@@ -81,12 +95,14 @@ def acquire_file(
         raise SourceAcquisitionError(
             "UNSUPPORTED_FILE_TYPE", f"unsupported file extension: {suffix or '<none>'}"
         )
-    if resolved.stat().st_size > MAX_SOURCE_BYTES:
+    with resolved.open("rb") as stream:
+        raw = stream.read(MAX_SOURCE_BYTES + 1)
+    if len(raw) > MAX_SOURCE_BYTES:
         raise SourceAcquisitionError(
             "SOURCE_TOO_LARGE", f"file exceeds {MAX_SOURCE_BYTES} bytes"
         )
     try:
-        text = resolved.read_text(encoding="utf-8-sig")
+        text = raw.decode("utf-8-sig")
     except UnicodeDecodeError as error:
         raise SourceAcquisitionError(
             "INVALID_TEXT_ENCODING", "file must be UTF-8 text"
@@ -107,7 +123,7 @@ def acquire_file(
         retrieved_at=now(),
         extractor=extractor,
         extraction_quality="high",
-    )
+    ), raw
 
 
 def acquire_url(
@@ -260,8 +276,8 @@ def write_staged_source(
     job_dir: Path,
     source: NormalizedSource,
     *,
-    original_path: Path | None = None,
-) -> None:
+    original_bytes: bytes | None = None,
+) -> Path | None:
     job_dir.mkdir(parents=True, exist_ok=False)
     input_dir = job_dir / "input"
     input_dir.mkdir()
@@ -273,7 +289,9 @@ def write_staged_source(
         encoding="utf-8",
         newline="\n",
     )
-    if original_path is not None:
-        resolved = original_path.resolve(strict=True)
-        destination = input_dir / f"original{resolved.suffix.lower()}"
-        shutil.copyfile(resolved, destination)
+    if original_bytes is not None and source.original_name is not None:
+        suffix = Path(source.original_name).suffix.lower()
+        destination = input_dir / f"original{suffix}"
+        destination.write_bytes(original_bytes)
+        return destination
+    return None
